@@ -33,6 +33,7 @@ from .exercise_crud import router as exercise_crud_router, ensure_crud_schema, a
 from .casa import router as casa_router, ensure_casa_schema, upsert_casa_exercises
 from .push_routes import router as push_router
 from .push import init_push_db, start_scheduler, stop_scheduler
+from . import hub_token
 from .auth import (
     get_authenticated_user,
     require_admin,
@@ -87,6 +88,22 @@ app.add_api_route(
 )
 
 @app.middleware("http")
+async def hub_token_rutas_bloqueadas(request, call_next):
+    # Rutas de cuenta/sesión/admin/WebAuthn cerradas para ENTRENOS_HUB_TOKEN, también en GET.
+    if hub_token.ruta_bloqueada(request.url.path):
+        try:
+            if hub_token.peticion_hub(request):
+                from fastapi.responses import JSONResponse
+
+                return JSONResponse(status_code=403, content={"detail": "Route not available for hub token"})
+        except HTTPException as exc:
+            from fastapi.responses import JSONResponse
+
+            return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+    return await call_next(request)
+
+
+@app.middleware("http")
 async def csrf_protection_middleware(request, call_next):
     if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
         path = request.url.path
@@ -94,6 +111,15 @@ async def csrf_protection_middleware(request, call_next):
         # Login no necesita CSRF porque todavía no existe sesión.
         # Health tampoco necesita protección.
         if path not in {"/api/auth/login", "/health"}:
+            # Hub Cainca con ENTRENOS_HUB_TOKEN válido (y desde red privada): sin CSRF.
+            # Las sesiones de navegador siguen exigiendo cookie + cabecera CSRF.
+            try:
+                if hub_token.peticion_hub(request):
+                    return await call_next(request)
+            except HTTPException as exc:
+                from fastapi.responses import JSONResponse
+
+                return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
             session_cookie = request.cookies.get("entrenamiento_session")
 
             if session_cookie:

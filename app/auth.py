@@ -8,6 +8,8 @@ from typing import Optional
 
 from fastapi import Depends, HTTPException, Request, Response, status
 from pwdlib import PasswordHash
+
+from . import hub_token
 from .database import get_connection
 
 
@@ -216,6 +218,8 @@ def get_authenticated_user(request: Request) -> sqlite3.Row:
     conn = get_connection()
 
     try:
+        if hub_token.peticion_hub(request):
+            return hub_token.usuario_hub(conn)
         return get_current_user(conn, session_token)
     finally:
         conn.close()

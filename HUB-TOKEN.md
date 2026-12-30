@@ -13,3 +13,11 @@ Reglas:
 - Cerradas para el token (403): `/api/auth/*`, `/api/admin/*`, `/api/webauthn/*`, `/api/users`.
 
 Nota: en `prod/2026-11-12` no existen POST/PUT/DELETE de rutinas ni PUT/DELETE de ejercicios (llegaron en la fase 7). Si `deploy/2026-11-12` del CT 105 las incluye, el token también sirve para ellas.
+
+## Autoría de agente (planes)
+
+Con el token válido, el Hub puede mandar `X-Agent-Id: muse|entrenador`
+(alias socrates→muse, grok→entrenador) y Entrenos lo usa como
+`created_by`/`updated_by` en planes, workouts y progress-notes.
+Sin token hub la cabecera se ignora: una sesión normal no puede
+suplantar a un agente. Ver PLANS.md.

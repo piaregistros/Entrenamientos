@@ -3,6 +3,7 @@ from app.auth import get_authenticated_user, resolve_target_user
 from app.database import get_connection
 from app.workout_expiration import workout_is_expired
 from app.progress_routes import recompute_exercise_progress
+from app.plan_routes import expire_workout_and_plan
 
 router = APIRouter()
 
@@ -31,10 +32,18 @@ def get_in_progress_workout(
                 wl.notes,
                 wl.status,
                 wl.current_exercise_id,
-                r.name AS routine_name
+                wl.plan_id,
+                wl.location_id,
+                wl.created_by,
+                wl.updated_by,
+                r.name AS routine_name,
+                loc.name AS location_name,
+                loc.slug AS location_slug
             FROM workout_logs wl
             LEFT JOIN routines r
                 ON r.id = wl.routine_id
+            LEFT JOIN locations loc
+                ON loc.id = wl.location_id
             WHERE wl.user_id = ?
               AND wl.status = 'in_progress'
             ORDER BY wl.date DESC
@@ -50,20 +59,24 @@ def get_in_progress_workout(
         # Si supera 180 minutos desde su inicio, se conserva en el historial
         # pero pasa a estado expired y deja de ser recuperable como activa.
         if workout_is_expired(workout["date"]):
-            conn.execute(
-                """
-                UPDATE workout_logs
-                SET status = 'expired'
-                WHERE id = ?
-                  AND user_id = ?
-                  AND status = 'in_progress'
-                """,
-                (workout["id"], current_user["id"]),
-            )
+            # Caducado: el plan enlazado pasa a cancelled.
+            expire_workout_and_plan(conn, workout["id"])
             conn.commit()
             return None
 
         result = dict(workout)
+        result["location"] = (
+            {
+                "id": result["location_id"],
+                "name": result.pop("location_name"),
+                "slug": result.pop("location_slug"),
+            }
+            if result.get("location_id")
+            else None
+        )
+        if not result.get("location_id"):
+            result.pop("location_name", None)
+            result.pop("location_slug", None)
 
         set_rows = conn.execute(
             """
@@ -123,10 +136,18 @@ def list_workouts(
                 wl.duration_minutes,
                 wl.notes,
                 wl.status,
-                r.name AS routine_name
+                wl.plan_id,
+                wl.location_id,
+                wl.created_by,
+                wl.updated_by,
+                r.name AS routine_name,
+                loc.name AS location_name,
+                loc.slug AS location_slug
             FROM workout_logs wl
             LEFT JOIN routines r
                 ON r.id = wl.routine_id
+            LEFT JOIN locations loc
+                ON loc.id = wl.location_id
             WHERE wl.user_id = ?
         """
 
@@ -142,6 +163,18 @@ def list_workouts(
 
         for workout_row in workout_rows:
             workout = dict(workout_row)
+            workout["location"] = (
+                {
+                    "id": workout["location_id"],
+                    "name": workout.pop("location_name"),
+                    "slug": workout.pop("location_slug"),
+                }
+                if workout.get("location_id")
+                else None
+            )
+            if not workout.get("location_id"):
+                workout.pop("location_name", None)
+                workout.pop("location_slug", None)
 
             set_rows = conn.execute(
                 """
@@ -189,7 +222,7 @@ def delete_workout(
     try:
         workout = conn.execute(
             """
-            SELECT id, status
+            SELECT id, status, plan_id
             FROM workout_logs
             WHERE id = ? AND user_id = ?
             """,
@@ -219,6 +252,23 @@ def delete_workout(
             """,
             (workout_id,),
         )
+
+        if workout["plan_id"]:
+            conn.execute(
+                """
+                UPDATE workout_plans
+                SET status = 'cancelled', workout_log_id = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND workout_log_id = ?
+                  AND status = 'in_progress'
+                """,
+                (workout["plan_id"], workout_id),
+            )
+            conn.execute(
+                "UPDATE workout_plans SET workout_log_id = NULL "
+                "WHERE workout_log_id = ?",
+                (workout_id,),
+            )
 
         conn.execute(
             """

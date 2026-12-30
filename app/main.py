@@ -1,7 +1,7 @@
 import uuid
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, HTTPException, File, UploadFile, Query
+from fastapi import Depends, FastAPI, HTTPException, File, Request, UploadFile, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
@@ -14,6 +14,15 @@ from .auth import (
     validate_csrf_token,
     CSRF_COOKIE_NAME,
 )
+
+from .actors import resolve_actor
+from .locations import (
+    equipment_available,
+    location_equipment,
+    resolve_location,
+    serialize_location,
+)
+from .plan_routes import router as plan_router
 
 from app.workout_history_routes import (
     get_in_progress_workout,
@@ -28,6 +37,7 @@ app = FastAPI(
 )
 
 app.include_router(auth_router)
+app.include_router(plan_router)
 
 app.add_api_route(
     "/api/workouts/in-progress",
@@ -78,6 +88,39 @@ async def csrf_protection_middleware(request, call_next):
 @app.on_event("startup")
 def startup():
     init_db()
+
+
+def _location_for(conn, user_id, location=None, location_id=None,
+                  plan_id=None, workout_id=None):
+    """Ubicación efectiva: plan/entreno > parámetro > ubicación activa."""
+    ref = location_id or location
+    if plan_id:
+        row = conn.execute(
+            "SELECT location_id FROM workout_plans WHERE id = ? AND user_id = ?",
+            (plan_id, user_id),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, "Plan no encontrado")
+        ref = row["location_id"] or ref
+    if workout_id:
+        row = conn.execute(
+            "SELECT location_id, plan_id FROM workout_logs "
+            "WHERE id = ? AND user_id = ?",
+            (workout_id, user_id),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, "Entrenamiento no encontrado")
+        ref = row["location_id"] or ref
+        if not ref and row["plan_id"]:
+            plan = conn.execute(
+                "SELECT location_id FROM workout_plans WHERE id = ?",
+                (row["plan_id"],),
+            ).fetchone()
+            ref = plan["location_id"] if plan else None
+    location_row = resolve_location(conn, user_id, ref)
+    if ref and location_row is None:
+        raise HTTPException(404, "Ubicación no encontrada")
+    return location_row
 
 
 @app.get("/api/health")
@@ -207,11 +250,22 @@ def get_routine(
 def get_routine_with_last_performance(
     routine_id: str,
     user_id: str | None = None,
+    location: str | None = None,
+    location_id: str | None = None,
+    plan_id: str | None = None,
+    workout_id: str | None = None,
     current_user = Depends(get_authenticated_user),
 ):
     target_user_id = resolve_target_user(current_user, user_id)
 
     conn = get_connection()
+    init_db()
+    location_row = _location_for(
+        conn, target_user_id, location, location_id, plan_id, workout_id
+    )
+    available_equipment = (
+        location_equipment(conn, location_row["id"]) if location_row else []
+    )
 
     # -----------------------------------------------------
     # Comprobar usuario
@@ -431,6 +485,11 @@ def get_routine_with_last_performance(
                     substitution["alternative_exercise_id"],
                 )).fetchall()
 
+            if not equipment_available(
+                substitution["equipment"], available_equipment
+            ):
+                continue
+
             alternatives.append({
                 "exercise_id": substitution[
                     "alternative_exercise_id"
@@ -439,6 +498,7 @@ def get_routine_with_last_performance(
                 "target_muscle": substitution["target_muscle"],
                 "category": substitution["category"],
                 "equipment": substitution["equipment"],
+                "equipment_available": True,
                 "safety_notes": substitution["safety_notes"],
                 "instructions": substitution["instructions"],
                 "contraindications": substitution["contraindications"],
@@ -564,9 +624,13 @@ def get_routine_with_last_performance(
             "substitutions": alternatives,
         })
 
+    location_payload = (
+        serialize_location(conn, location_row) if location_row else None
+    )
     conn.close()
 
     return {
+        "location": location_payload,
         "routine": {
             "id": routine["id"],
             "user_id": routine["user_id"],
@@ -664,6 +728,8 @@ class UserGoalUpdate(BaseModel):
 
 
 class ProgressNoteCreate(BaseModel):
+    created_by: str | None = None
+    origin: str | None = None
     user_id: str
     workout_log_id: str | None = None
     date: str
@@ -677,6 +743,8 @@ class ProgressNoteCreate(BaseModel):
 
 
 class ProgressNoteUpdate(BaseModel):
+    created_by: str | None = None
+    origin: str | None = None
     date: str
     energy: int | None = None
     satisfaction: int | None = None
@@ -1435,6 +1503,7 @@ def validate_progress_note_workout(
 @app.post("/api/progress-notes")
 def create_progress_note(
     note: ProgressNoteCreate,
+    request: Request,
     current_user=Depends(get_authenticated_user),
 ):
     target_user_id = resolve_target_user(current_user, note.user_id)
@@ -1443,6 +1512,8 @@ def create_progress_note(
     validate_progress_note_ratings(note)
 
     note_id = str(uuid.uuid4())
+    actor = resolve_actor(request, current_user, note.created_by or note.origin)
+    init_db()
     conn = get_connection()
 
     try:
@@ -1482,9 +1553,11 @@ def create_progress_note(
                 motivation,
                 recovery,
                 soreness,
-                notes
+                notes,
+                created_by,
+                updated_by
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 note_id,
@@ -1498,6 +1571,8 @@ def create_progress_note(
                 note.recovery,
                 note.soreness,
                 note.notes,
+                actor,
+                actor,
             ),
         )
 
@@ -1517,6 +1592,8 @@ def create_progress_note(
                 recovery,
                 soreness,
                 notes,
+                created_by,
+                updated_by,
                 created_at
             FROM progress_notes
             WHERE id = ?
@@ -1554,6 +1631,8 @@ def get_progress_notes(
                 recovery,
                 soreness,
                 notes,
+                created_by,
+                updated_by,
                 created_at
             FROM progress_notes
             WHERE user_id = ?
@@ -1576,13 +1655,15 @@ def update_progress_note(
     note_id: str,
     note: ProgressNoteUpdate,
     user_id: str,
+    request: Request,
     current_user=Depends(get_authenticated_user),
 ):
     target_user_id = resolve_target_user(current_user, user_id)
 
     validate_progress_note_date(note.date)
     validate_progress_note_ratings(note)
-
+    actor = resolve_actor(request, current_user, note.created_by or note.origin)
+    init_db()
     conn = get_connection()
 
     try:
@@ -1613,7 +1694,9 @@ def update_progress_note(
                 motivation = ?,
                 recovery = ?,
                 soreness = ?,
-                notes = ?
+                notes = ?,
+                updated_by = ?,
+                updated_at = CURRENT_TIMESTAMP
             WHERE id = ?
               AND user_id = ?
             """,
@@ -1626,6 +1709,7 @@ def update_progress_note(
                 note.recovery,
                 note.soreness,
                 note.notes,
+                actor,
                 note_id,
                 target_user_id,
             ),
@@ -1647,6 +1731,8 @@ def update_progress_note(
                 recovery,
                 soreness,
                 notes,
+                created_by,
+                updated_by,
                 created_at
             FROM progress_notes
             WHERE id = ?
@@ -3279,6 +3365,11 @@ class WorkoutCreate(BaseModel):
     user_id: str
     routine_id: str | None = None
     notes: str | None = None
+    plan_id: str | None = None
+    location_id: str | None = None
+    location: str | None = None
+    created_by: str | None = None
+    origin: str | None = None
 
 
 class WorkoutSetCreate(BaseModel):
@@ -3292,6 +3383,8 @@ class WorkoutSetCreate(BaseModel):
 
 
 class WorkoutUpdate(BaseModel):
+    created_by: str | None = None
+    origin: str | None = None
     status: str
     duration_minutes: int | None = None
     notes: str | None = None
@@ -3301,9 +3394,14 @@ class WorkoutUpdate(BaseModel):
 @app.post("/api/workouts")
 def create_workout(
     workout: WorkoutCreate,
+    request: Request,
     current_user = Depends(get_authenticated_user),
 ):
     user_id = resolve_target_user(current_user, workout.user_id)
+    actor = resolve_actor(
+        request, current_user, workout.created_by or workout.origin
+    )
+    init_db()
     conn = get_connection()
 
     user = conn.execute(
@@ -3328,7 +3426,11 @@ def create_workout(
             routine_id,
             date,
             status,
-            current_exercise_id
+            current_exercise_id,
+            plan_id,
+            location_id,
+            created_by,
+            updated_by
         FROM workout_logs
         WHERE user_id = ?
           AND status = 'in_progress'
@@ -3360,6 +3462,10 @@ def create_workout(
                 "date": existing_in_progress["date"],
                 "status": "in_progress",
                 "current_exercise_id": existing_in_progress["current_exercise_id"],
+                "plan_id": existing_in_progress["plan_id"],
+                "location_id": existing_in_progress["location_id"],
+                "created_by": existing_in_progress["created_by"],
+                "updated_by": existing_in_progress["updated_by"],
                 "existing": True,
             }
 
@@ -3382,6 +3488,31 @@ def create_workout(
                 detail="Rutina no encontrada para este usuario",
             )
 
+    plan_row = None
+    if workout.plan_id:
+        plan_row = conn.execute(
+            "SELECT * FROM workout_plans WHERE id = ? AND user_id = ?",
+            (workout.plan_id, user_id),
+        ).fetchone()
+        if plan_row is None:
+            conn.close()
+            raise HTTPException(404, "Plan no encontrado")
+        if plan_row["status"] not in ("planned", "in_progress"):
+            conn.close()
+            raise HTTPException(
+                409, f"No se puede iniciar un plan en estado {plan_row['status']}"
+            )
+    location_row = _location_for(
+        conn,
+        user_id,
+        workout.location,
+        workout.location_id,
+        plan_id=workout.plan_id,
+    )
+    routine_id = workout.routine_id or (
+        plan_row["routine_id"] if plan_row else None
+    )
+
     workout_id = str(uuid.uuid4())
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -3393,18 +3524,36 @@ def create_workout(
             routine_id,
             date,
             notes,
-            status
+            status,
+            plan_id,
+            location_id,
+            created_by,
+            updated_by
         )
-        VALUES (?, ?, ?, ?, ?, 'in_progress')
+        VALUES (?, ?, ?, ?, ?, 'in_progress', ?, ?, ?, ?)
         """,
         (
             workout_id,
             user_id,
-            workout.routine_id,
+            routine_id,
             now,
             workout.notes,
+            workout.plan_id,
+            location_row["id"] if location_row else None,
+            actor,
+            actor,
         ),
     )
+    if plan_row is not None:
+        conn.execute(
+            """
+            UPDATE workout_plans
+            SET status = 'in_progress', workout_log_id = ?, updated_by = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            (workout_id, actor, workout.plan_id),
+        )
 
     conn.commit()
     conn.close()
@@ -3412,9 +3561,13 @@ def create_workout(
     return {
         "id": workout_id,
         "user_id": user_id,
-        "routine_id": workout.routine_id,
+        "routine_id": routine_id,
         "date": now,
         "status": "in_progress",
+        "plan_id": workout.plan_id,
+        "location_id": location_row["id"] if location_row else None,
+        "created_by": actor,
+        "updated_by": actor,
     }
 
 
@@ -3439,12 +3592,15 @@ def substitute_workout_exercise(
     # Comprobar sesión
     # -----------------------------------------------------
 
+    init_db()
     workout = conn.execute("""
         SELECT
             id,
             user_id,
             routine_id,
-            status
+            status,
+            plan_id,
+            location_id
         FROM workout_logs
         WHERE id = ?
           AND user_id = ?
@@ -3566,6 +3722,23 @@ def substitute_workout_exercise(
         raise HTTPException(
             status_code=400,
             detail="El ejercicio alternativo no está configurado como sustitución válida"
+        )
+
+    # El sustituto debe poder hacerse con el material de la ubicación
+    # del entreno (o de su plan).
+    location_row = _location_for(
+        conn, user_id, workout_id=workout_id
+    )
+    if location_row is not None and not equipment_available(
+        substitute["equipment"], location_equipment(conn, location_row["id"])
+    ):
+        conn.close()
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "El ejercicio alternativo no tiene material en "
+                f"{location_row['name']}"
+            ),
         )
 
     # -----------------------------------------------------
@@ -4528,10 +4701,21 @@ def get_routine_recommendations(
 def get_exercise_substitutions(
     exercise_id: str,
     user_id: str,
+    location: str | None = None,
+    location_id: str | None = None,
+    plan_id: str | None = None,
+    workout_id: str | None = None,
     current_user = Depends(get_authenticated_user),
 ):
     user_id = resolve_target_user(current_user, user_id)
+    init_db()
     conn = get_connection()
+    location_row = _location_for(
+        conn, user_id, location, location_id, plan_id, workout_id
+    )
+    available_equipment = (
+        location_equipment(conn, location_row["id"]) if location_row else []
+    )
 
     exercise = conn.execute("""
         SELECT id, name, equipment, target_muscle, category
@@ -4583,12 +4767,15 @@ def get_exercise_substitutions(
     result = []
 
     for row in rows:
+        if not equipment_available(row["equipment"], available_equipment):
+            continue
         result.append({
             "exercise_id": row["alternative_exercise_id"],
             "name": row["name"],
             "target_muscle": row["target_muscle"],
             "category": row["category"],
             "equipment": row["equipment"],
+            "equipment_available": True,
             "safety_notes": row["safety_notes"],
             "instructions": row["instructions"],
             "contraindications": row["contraindications"],
@@ -4598,11 +4785,15 @@ def get_exercise_substitutions(
             "same_movement_pattern": bool(row["same_movement_pattern"]),
         })
 
+    location_payload = (
+        serialize_location(conn, location_row) if location_row else None
+    )
     conn.close()
 
     return {
         "exercise_id": exercise["id"],
         "exercise_name": exercise["name"],
+        "location": location_payload,
         "substitutions": result,
     }
 
@@ -4628,10 +4819,18 @@ def get_workout(
             wl.notes,
             wl.status,
             wl.current_exercise_id,
-            r.name AS routine_name
+            wl.plan_id,
+            wl.location_id,
+            wl.created_by,
+            wl.updated_by,
+            r.name AS routine_name,
+            loc.name AS location_name,
+            loc.slug AS location_slug
         FROM workout_logs wl
         LEFT JOIN routines r
           ON r.id = wl.routine_id
+        LEFT JOIN locations loc
+          ON loc.id = wl.location_id
         WHERE wl.id = ?
           AND wl.user_id = ?
         """,
@@ -4671,10 +4870,18 @@ def get_workout(
                 wl.notes,
                 wl.status,
                 wl.current_exercise_id,
-                r.name AS routine_name
+                wl.plan_id,
+                wl.location_id,
+                wl.created_by,
+                wl.updated_by,
+                r.name AS routine_name,
+                loc.name AS location_name,
+                loc.slug AS location_slug
             FROM workout_logs wl
             LEFT JOIN routines r
               ON r.id = wl.routine_id
+            LEFT JOIN locations loc
+              ON loc.id = wl.location_id
             WHERE wl.id = ?
               AND wl.user_id = ?
             """,
@@ -4719,6 +4926,19 @@ def get_workout(
         "notes": workout["notes"],
         "status": workout["status"],
         "current_exercise_id": workout["current_exercise_id"],
+        "plan_id": workout["plan_id"],
+        "location_id": workout["location_id"],
+        "location": (
+            {
+                "id": workout["location_id"],
+                "name": workout["location_name"],
+                "slug": workout["location_slug"],
+            }
+            if workout["location_id"]
+            else None
+        ),
+        "created_by": workout["created_by"],
+        "updated_by": workout["updated_by"],
         "sets": result_sets,
     }
 
@@ -4727,9 +4947,14 @@ def update_workout(
     workout_id: str,
     workout: WorkoutUpdate,
     user_id: str,
+    request: Request,
     current_user = Depends(get_authenticated_user),
 ):
     user_id = resolve_target_user(current_user, user_id)
+    actor = resolve_actor(
+        request, current_user, workout.created_by or workout.origin
+    )
+    init_db()
 
     if workout.status not in {
         "in_progress",
@@ -4749,7 +4974,8 @@ def update_workout(
         SELECT
             id,
             user_id,
-            status
+            status,
+            plan_id
         FROM workout_logs
         WHERE id = ?
           AND user_id = ?
@@ -4806,7 +5032,8 @@ def update_workout(
             status = ?,
             duration_minutes = ?,
             notes = ?,
-            current_exercise_id = ?
+            current_exercise_id = ?,
+            updated_by = ?
         WHERE id = ?
           AND user_id = ?
         """,
@@ -4815,10 +5042,22 @@ def update_workout(
             workout.duration_minutes,
             workout.notes,
             workout.current_exercise_id,
+            actor,
             workout_id,
             user_id,
         ),
     )
+
+    # El plan enlazado sigue al entreno al completarse/cancelarse.
+    if existing["plan_id"] and workout.status in ("completed", "cancelled"):
+        conn.execute(
+            """
+            UPDATE workout_plans
+            SET status = ?, updated_by = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND status = 'in_progress'
+            """,
+            (workout.status, actor, existing["plan_id"]),
+        )
 
     conn.commit()
 
@@ -4832,7 +5071,11 @@ def update_workout(
             duration_minutes,
             notes,
             status,
-            current_exercise_id
+            current_exercise_id,
+            plan_id,
+            location_id,
+            created_by,
+            updated_by
         FROM workout_logs
         WHERE id = ?
           AND user_id = ?

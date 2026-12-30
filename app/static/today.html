@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Entreno de hoy · Cainca</title>
+<style>
+  :root{--cream:#faf6ef;--slate:#334155;--coral:#ff6b57;--mint:#bfe8d8;--card:#fffdf8;--muted:#7a8699}
+  *{box-sizing:border-box} body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:var(--cream);color:var(--slate)}
+  main{max-width:560px;margin:0 auto;padding:20px 16px 40px}
+  h1{font-size:22px;margin:8px 0 4px} .sub{color:var(--muted);font-size:14px;margin-bottom:16px}
+  .card{background:var(--card);border:1px solid #eadfcd;border-radius:18px;padding:18px;box-shadow:0 6px 24px rgba(51,65,85,.08)}
+  .badge{display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;background:var(--mint)}
+  .badge.planned{background:#ffe3dd}.badge.in_progress{background:#fff0c2}.badge.completed{background:var(--mint)}
+  .meta{color:var(--muted);font-size:13px;margin:10px 0}
+  ul{list-style:none;margin:12px 0;padding:0} li{padding:10px 0;border-top:1px solid #f0e7d6}
+  li b{display:block} li span{color:var(--muted);font-size:13px}
+  li .warn{color:var(--coral);font-weight:600}
+  button{width:100%;padding:15px;border:0;border-radius:14px;background:var(--coral);color:#fff;font-size:17px;font-weight:700;cursor:pointer}
+  button:disabled{opacity:.55} button.ghost{background:transparent;color:var(--slate);border:1px solid #d8cfba;margin-top:10px;font-size:15px;padding:12px}
+  .locs{display:flex;gap:8px;margin:14px 0}.locs button{flex:1;background:#fff;color:var(--slate);border:1px solid #d8cfba;font-size:14px;padding:10px}
+  .locs button.on{background:var(--slate);color:#fff}
+  .empty{text-align:center;padding:28px 10px;color:var(--muted)}
+</style>
+</head>
+<body>
+<main>
+  <h1>Entreno de hoy</h1>
+  <div class="sub" id="fecha"></div>
+  <div class="locs" id="locs" aria-label="Ubicación activa"></div>
+  <section class="card" id="card"><div class="empty">Cargando…</div></section>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const csrf=()=>document.cookie.split('; ').find(c=>c.startsWith('entrenamiento_csrf='))?.split('=')[1]||'';
+const actorName=a=>({pablo:'Pablo',muse:'Sócrates (Muse)',entrenador:'Entrenador'})[a]||a;
+async function api(path,opts={}){
+  const r=await fetch(path,{headers:{'Content-Type':'application/json','X-CSRF-Token':csrf()},...opts});
+  if(r.status===401) throw new Error('Inicia sesión en la app y vuelve aquí.');
+  if(!r.ok) throw new Error((await r.json().catch(()=>({}))).detail?.message||'Error '+r.status);
+  return r.status===204?null:r.json();
+}
+let plan=null;
+async function loadLocations(){
+  const d=await api('/api/user-equipment');
+  $('locs').innerHTML=d.locations.map(l=>
+    `<button class="${l.is_active?'on':''}" data-slug="${l.slug}">${l.name}${l.is_active?' · activa':''}</button>`).join('');
+  $('locs').querySelectorAll('button').forEach(b=>b.onclick=async()=>{
+    await api('/api/user-equipment/active',{method:'POST',body:JSON.stringify({location:b.dataset.slug})});
+    load();
+  });
+}
+function render(){
+  const c=$('card');
+  if(!plan){c.innerHTML='<div class="empty">Sin plan para hoy.<br>Sócrates es tu entrenador principal; si no hay plan, el Entrenador de respaldo puede crear uno.</div>';return;}
+  const estado={planned:'Planificado',in_progress:'En curso',completed:'Completado',cancelled:'Cancelado'}[plan.status]||plan.status;
+  const items=plan.exercises.map(e=>{
+    const dosis=[e.sets?e.sets+' series':null,e.reps?e.reps+' reps':null,
+      e.weight_kg?e.weight_kg+' kg':null,e.rpe?'RPE '+e.rpe:null,e.rir!=null?'RIR '+e.rir:null].filter(Boolean).join(' · ');
+    const warn=e.equipment_available===false?`<span class="warn">Sin material en ${plan.location?.name||'esta ubicación'} (${e.equipment||''})</span>`:'';
+    return `<li><b>${e.name||'Ejercicio'}</b><span>${dosis}</span>${e.notes?`<br><span>${e.notes}</span>`:''}${warn?'<br>'+warn:''}</li>`;
+  }).join('');
+  const boton=plan.status==='planned'?'<button id="start">Empezar entreno</button>'
+    :plan.status==='in_progress'?'<button id="complete">Terminar entreno</button>'
+    :'';
+  c.innerHTML=`<span class="badge ${plan.status}">${estado}</span>
+    <h2 style="margin:12px 0 0">${plan.title||plan.routine_name||'Entrenamiento'}</h2>
+    <div class="meta">${plan.location?plan.location.name+' · ':''}Planificado por ${actorName(plan.created_by)}${plan.updated_by!==plan.created_by?' · editado por '+actorName(plan.updated_by):''}</div>
+    ${plan.notes?`<p>${plan.notes}</p>`:''}
+    <ul>${items||'<li><span>Sin ejercicios detallados</span></li>'}</ul>${boton}`;
+  const start=$('start'),complete=$('complete');
+  if(start)start.onclick=async()=>{start.disabled=true;await api(`/api/plans/${plan.id}/start`,{method:'POST'});load();};
+  if(complete)complete.onclick=async()=>{complete.disabled=true;await api(`/api/plans/${plan.id}/complete`,{method:'POST'});load();};
+}
+async function load(){
+  $('fecha').textContent=new Date().toLocaleDateString('es-ES',{weekday:'long',day:'numeric',month:'long'});
+  try{await loadLocations();plan=await api('/api/plans/today');render();}
+  catch(e){$('card').innerHTML=`<div class="empty">${e.message}</div>`;}
+}
+load();
+</script>
+</body>
+</html>

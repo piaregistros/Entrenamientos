@@ -5,6 +5,79 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 DB_PATH = DATA_DIR / "entrenamiento.db"
 
+# Material canónico del perfil completo (Aljucer). La migración suma además
+# cualquier equipo que ya exista en el catálogo de ejercicios, para que el
+# perfil actual del usuario se conserve tal cual como "Aljucer".
+CANONICAL_EQUIPMENT = [
+    "Barra",
+    "Barra dominadas",
+    "Máquina",
+    "Polea",
+    "Mancuernas",
+    "Mancuerna",
+    "Banco",
+    "Peso corporal",
+]
+
+# Ubicaciones por defecto: Aljucer completo (activa) y Librilla, donde solo
+# hay barra de dominadas.
+DEFAULT_LOCATIONS = [
+    ("aljucer", "Aljucer", None),  # None = perfil completo
+    ("librilla", "Librilla", ["Barra dominadas"]),
+]
+
+
+def ensure_locations(conn, user_id: str) -> None:
+    """Crea Aljucer/Librilla para el usuario si aún no existen (idempotente).
+
+    No pisa material ya editado: solo inserta lo que falta. Si el usuario
+    no tiene ubicación activa, Aljucer queda activa.
+    """
+    import uuid
+
+    catalog = []
+    try:
+        catalog = [
+            row[0]
+            for row in conn.execute(
+                "SELECT DISTINCT equipment FROM exercises "
+                "WHERE equipment IS NOT NULL AND TRIM(equipment) <> ''"
+            ).fetchall()
+        ]
+    except Exception:
+        catalog = []
+    full_profile = list(dict.fromkeys(CANONICAL_EQUIPMENT + catalog))
+
+    for slug, name, equipment in DEFAULT_LOCATIONS:
+        row = conn.execute(
+            "SELECT id FROM locations WHERE user_id = ? AND slug = ?",
+            (user_id, slug),
+        ).fetchone()
+        if row is None:
+            location_id = str(uuid.uuid4())
+            conn.execute(
+                "INSERT INTO locations (id, user_id, name, slug, is_active) "
+                "VALUES (?, ?, ?, ?, 0)",
+                (location_id, user_id, name, slug),
+            )
+            for item in (full_profile if equipment is None else equipment):
+                conn.execute(
+                    "INSERT OR IGNORE INTO location_equipment "
+                    "(location_id, equipment) VALUES (?, ?)",
+                    (location_id, item),
+                )
+
+    active = conn.execute(
+        "SELECT id FROM locations WHERE user_id = ? AND is_active = 1",
+        (user_id,),
+    ).fetchone()
+    if active is None:
+        conn.execute(
+            "UPDATE locations SET is_active = 1 "
+            "WHERE user_id = ? AND slug = 'aljucer'",
+            (user_id,),
+        )
+
 
 def get_connection() -> sqlite3.Connection:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -297,6 +370,71 @@ def init_db() -> None:
 
         CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires_at
             ON auth_sessions(expires_at);
+
+        CREATE TABLE IF NOT EXISTS locations (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            slug TEXT NOT NULL,
+            is_active INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (user_id) REFERENCES users(id),
+            UNIQUE (user_id, slug)
+        );
+
+        CREATE TABLE IF NOT EXISTS location_equipment (
+            location_id TEXT NOT NULL,
+            equipment TEXT NOT NULL,
+            PRIMARY KEY (location_id, equipment),
+            FOREIGN KEY (location_id) REFERENCES locations(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS workout_plans (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            date TEXT NOT NULL,
+            location_id TEXT,
+            routine_id TEXT,
+            title TEXT,
+            status TEXT NOT NULL DEFAULT 'planned',
+            notes TEXT,
+            workout_log_id TEXT,
+            created_by TEXT NOT NULL DEFAULT 'pablo',
+            updated_by TEXT NOT NULL DEFAULT 'pablo',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (user_id) REFERENCES users(id),
+            FOREIGN KEY (location_id) REFERENCES locations(id),
+            FOREIGN KEY (routine_id) REFERENCES routines(id),
+            FOREIGN KEY (workout_log_id) REFERENCES workout_logs(id),
+            CHECK (status IN ('planned', 'in_progress', 'completed', 'cancelled'))
+        );
+
+        CREATE TABLE IF NOT EXISTS workout_plan_exercises (
+            id TEXT PRIMARY KEY,
+            plan_id TEXT NOT NULL,
+            exercise_id TEXT,
+            name TEXT,
+            "order" INTEGER NOT NULL,
+            sets INTEGER,
+            rep_min INTEGER,
+            rep_max INTEGER,
+            reps_text TEXT,
+            weight_kg REAL,
+            rpe REAL,
+            rir INTEGER,
+            rest_seconds INTEGER,
+            notes TEXT,
+            FOREIGN KEY (plan_id) REFERENCES workout_plans(id) ON DELETE CASCADE,
+            FOREIGN KEY (exercise_id) REFERENCES exercises(id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_workout_plans_user_date
+            ON workout_plans(user_id, date DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_workout_plan_exercises_plan
+            ON workout_plan_exercises(plan_id, "order");
         """
     )
 
@@ -385,6 +523,53 @@ def init_db() -> None:
     for column_name, statement in body_metric_missing_columns:
         if column_name not in body_metric_columns:
             conn.execute(statement)
+
+    # Planes por agente + material por ubicación + autoría.
+    # Columnas nuevas en tablas existentes (bases anteriores a esta rama).
+    for table, columns in {
+        "workout_logs": [
+            ("plan_id", "TEXT"),
+            ("location_id", "TEXT"),
+            ("created_by", "TEXT NOT NULL DEFAULT 'pablo'"),
+            ("updated_by", "TEXT NOT NULL DEFAULT 'pablo'"),
+        ],
+        "progress_notes": [
+            ("created_by", "TEXT NOT NULL DEFAULT 'pablo'"),
+            ("updated_by", "TEXT NOT NULL DEFAULT 'pablo'"),
+            ("updated_at", "TEXT"),
+        ],
+    }.items():
+        existing = {
+            row["name"]
+            for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        for column_name, column_type in columns:
+            if column_name not in existing:
+                conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN {column_name} {column_type}"
+                )
+
+    # Un solo plan activo por usuario y día (el segundo agente no duplica)
+    # y una sola ubicación activa por usuario.
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_workout_plans_one_active_day
+            ON workout_plans(user_id, date)
+            WHERE status IN ('planned', 'in_progress')
+        """
+    )
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_locations_one_active
+            ON locations(user_id)
+            WHERE is_active = 1
+        """
+    )
+
+    # Migración de material: el perfil actual queda como Aljucer (activo)
+    # y se crea Librilla solo con barra de dominadas.
+    for user_row in conn.execute("SELECT id FROM users").fetchall():
+        ensure_locations(conn, user_row["id"])
 
     # Valores por defecto para ejercicios existentes.
     conn.execute(

@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends
 from app.auth import get_authenticated_user, resolve_target_user
-from app.database import get_connection
+from app.database import get_connection, init_db
 from app.workout_expiration import workout_is_expired
 
 router = APIRouter()
@@ -16,6 +16,7 @@ def get_in_progress_workout(
     Solo puede existir una sesión activa recuperable. Si por datos antiguos
     hubiera más de una, se devuelve la más reciente.
     """
+    init_db()
     conn = get_connection()
 
     try:
@@ -30,10 +31,18 @@ def get_in_progress_workout(
                 wl.notes,
                 wl.status,
                 wl.current_exercise_id,
-                r.name AS routine_name
+                wl.plan_id,
+                wl.location_id,
+                wl.created_by,
+                wl.updated_by,
+                r.name AS routine_name,
+                loc.name AS location_name,
+                loc.slug AS location_slug
             FROM workout_logs wl
             LEFT JOIN routines r
                 ON r.id = wl.routine_id
+            LEFT JOIN locations loc
+                ON loc.id = wl.location_id
             WHERE wl.user_id = ?
               AND wl.status = 'in_progress'
             ORDER BY wl.date DESC
@@ -108,6 +117,7 @@ def list_workouts(
     """
     target_user_id = resolve_target_user(current_user, user_id)
 
+    init_db()
     conn = get_connection()
 
     try:
@@ -122,10 +132,18 @@ def list_workouts(
                 wl.duration_minutes,
                 wl.notes,
                 wl.status,
-                r.name AS routine_name
+                wl.plan_id,
+                wl.location_id,
+                wl.created_by,
+                wl.updated_by,
+                r.name AS routine_name,
+                loc.name AS location_name,
+                loc.slug AS location_slug
             FROM workout_logs wl
             LEFT JOIN routines r
                 ON r.id = wl.routine_id
+            LEFT JOIN locations loc
+                ON loc.id = wl.location_id
             WHERE wl.user_id = ?
         """
 

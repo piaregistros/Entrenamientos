@@ -22,6 +22,10 @@ from pydantic import BaseModel
 
 from .auth import get_authenticated_user, resolve_target_user
 from .database import get_connection
+from .locations import equipment_available as _loc_equipment_available
+from .locations import location_equipment as _location_equipment
+from .locations import location_for as _location_for
+from .locations import serialize_location as _serialize_location
 from .progression_db import compute_exercise_target
 
 logger = logging.getLogger(__name__)
@@ -432,7 +436,8 @@ def apply_always_substitutions(conn, workout_id: str, user_id: str, routine_id: 
 
 # ------------------------------------------------------------------ ranking
 def rank_substitutes(conn, user_id, exercise_id, workout_id=None, routine_id=None, q=None,
-                     include_all=False, limit=None) -> dict:
+                     include_all=False, limit=None, location=None, location_id=None,
+                     plan_id=None) -> dict:
     meta = {r["id"]: r for r in _exercise_meta(conn)}
     orig = meta.get(exercise_id)
     if not orig or not orig.get("is_active"):
@@ -467,15 +472,22 @@ def rank_substitutes(conn, user_id, exercise_id, workout_id=None, routine_id=Non
     ).fetchone()
     always_id = always_row["substitute_exercise_id"] if always_row else None
     unavailable = unavailable_equipment(conn, user_id)
-    location = "gimnasio"
+    routine_loc = "gimnasio"
     home_avail = set()
     try:
         from .casa import routine_location, load_home_available
-        location = routine_location(conn, routine_id) if routine_id else "gimnasio"
-        if location == "casa":
+        routine_loc = routine_location(conn, routine_id) if routine_id else "gimnasio"
+        if routine_loc == "casa":
             home_avail = load_home_available(conn, user_id)
     except Exception:
-        location, home_avail = "gimnasio", set()
+        routine_loc, home_avail = "gimnasio", set()
+    # Ubicación (Aljucer/Librilla): la del plan/entreno, la pedida o la
+    # activa. Solo filtra material en ubicaciones restrictivas
+    # (Librilla); Aljucer es el perfil completo y no oculta nada.
+    loc_row, filtrar_material = _location_for(
+        conn, user_id, location, location_id, plan_id, workout_id
+    )
+    loc_equipment = _location_equipment(conn, loc_row["id"]) if loc_row else []
     progress = {}
     try:
         for r in conn.execute("SELECT exercise_id, next_weight_kg, next_reps FROM exercise_progress WHERE user_id = ?",
@@ -492,6 +504,10 @@ def rank_substitutes(conn, user_id, exercise_id, workout_id=None, routine_id=Non
         if needle and needle not in norm(cand["name"]) and needle not in norm(cand.get("equipment")) \
                 and needle not in norm(cand.get("target_muscle")):
             continue
+        if filtrar_material and not _loc_equipment_available(
+            cand.get("equipment"), loc_equipment
+        ):
+            continue
         score, level, reason = score_pair(orig, cand)
         row = table.get(cid)
         if row is not None:
@@ -505,7 +521,7 @@ def rank_substitutes(conn, user_id, exercise_id, workout_id=None, routine_id=Non
                 level = "muscle"
         pref = prefs.get(cid)
         home_doable = True
-        if location == "casa":
+        if routine_loc == "casa":
             from .casa import is_home_doable
             home_doable = is_home_doable(cand.get("name"), cand.get("equipment"), home_avail)
             if home_doable:
@@ -533,8 +549,11 @@ def rank_substitutes(conn, user_id, exercise_id, workout_id=None, routine_id=Non
             "previously_used": pref is not None,
             "times_used": pref["times_used"] if pref else 0,
             "always_in_routine": cid == always_id,
-            "unavailable_equipment": gym_unavail or (location == "casa" and not home_doable),
-            "home_doable": home_doable if location == "casa" else None,
+            "unavailable_equipment": gym_unavail or (routine_loc == "casa" and not home_doable),
+            "equipment_available": True if (loc_row and loc_row["slug"] == "aljucer")
+                else _loc_equipment_available(cand.get("equipment"), loc_equipment)
+                if loc_row else None,
+            "home_doable": home_doable if routine_loc == "casa" else None,
             "suggested_weight_kg": w,
             "suggested_reps": reps,
             "priority": 1 if score >= 85 else 2 if score >= 65 else 3,
@@ -548,7 +567,9 @@ def rank_substitutes(conn, user_id, exercise_id, workout_id=None, routine_id=Non
     if limit:
         items = items[:limit]
     orig_unavailable = is_unavailable(orig.get("equipment"), unavailable)
-    if location == "casa":
+    if filtrar_material and not _loc_equipment_available(orig.get("equipment"), loc_equipment):
+        orig_unavailable = True
+    if routine_loc == "casa":
         from .casa import is_home_doable as _ihd
         orig_unavailable = orig_unavailable or (not _ihd(orig.get("name"), orig.get("equipment"), home_avail))
     proposed = next((i["exercise_id"] for i in items if i["suggested"] and not i["unavailable_equipment"]), None)
@@ -556,6 +577,7 @@ def rank_substitutes(conn, user_id, exercise_id, workout_id=None, routine_id=Non
         "exercise_id": orig["id"],
         "exercise_name": orig["name"],
         "equipment": orig.get("equipment"),
+        "location": _serialize_location(conn, loc_row) if loc_row else None,
         "original_unavailable": orig_unavailable,
         "proposed_exercise_id": proposed if orig_unavailable else None,
         "unavailable_equipment": sorted(unavailable),
@@ -653,6 +675,9 @@ def get_exercise_substitutions(
     user_id: str | None = None,
     workout_id: str | None = None,
     routine_id: str | None = None,
+    location: str | None = None,
+    location_id: str | None = None,
+    plan_id: str | None = None,
     q: str | None = None,
     all: bool = False,
     limit: int | None = Query(default=None, ge=1, le=200),
@@ -669,7 +694,8 @@ def get_exercise_substitutions(
             if not wl or wl["user_id"] != user_id:
                 raise HTTPException(status_code=404, detail="Entrenamiento no encontrado")
         return rank_substitutes(conn, user_id, exercise_id, workout_id=workout_id, routine_id=routine_id,
-                                q=q, include_all=all, limit=limit)
+                                q=q, include_all=all, limit=limit, location=location,
+                                location_id=location_id, plan_id=plan_id)
     finally:
         conn.close()
 
